@@ -463,19 +463,42 @@ class TensorRTEngine(object):
                 self.close()
                 raise
 
-    def _build(self, trt, engine_path, onnx_sibling, logger):
+    def _release_buffers_locked(self):
+        self.context = None
+        self.engine = None
+        if self._cuda is not None:
+            self.stream = None
+            self.dev = []
+            self.host = []
+            self.bindings = []
+            return
+        rt = self._cudrv if self._cudrv is not None else self._cudart
+        if rt is not None:
+            for ptr in self.dev:
+                try:
+                    rt.free(ptr)
+                except Exception:
+                    pass
+            if self.stream:
+                try:
+                    rt.destroy_stream(self.stream)
+                except Exception:
+                    pass
+        self.stream = None
+        self.dev = []
+        self.host = []
+        self.bindings = []
+
+    def _load_and_alloc_locked(self, trt, engine_path, logger):
         runtime = trt.Runtime(logger)
         with open(engine_path, 'rb') as fh:
             self.engine = runtime.deserialize_cuda_engine(fh.read())
-        if self.engine is None and _auto_build_trt_engine(onnx_sibling, engine_path):
-            with open(engine_path, 'rb') as fh:
-                self.engine = runtime.deserialize_cuda_engine(fh.read())
         if self.engine is None:
-            raise RuntimeError(
-                'TensorRT khong doc duoc %s. Gan nhu chac chan engine nay build '
-                'tren may/phien ban khac - chay `python3 tools/setup_jetson_models.py --force`.'
-                % engine_path)
+            return False
         self.context = self.engine.create_execution_context()
+        if self.context is None:
+            self.engine = None
+            return False
         self._new_api = hasattr(self.engine, 'num_io_tensors')
 
         self.host, self.dev, self.names, self.shapes = [], [], [], []
@@ -502,6 +525,46 @@ class TensorRTEngine(object):
         else:
             self.stream = self._cudart.create_stream()
         self.bindings = [int(d) for d in self.dev]
+        return True
+
+    def _self_test_locked(self):
+        """Chay thu 1 frame 0 de phat hien engine copy tu xe khac (deserialize OK nhung execute=False)."""
+        i0 = self.in_idx[0]
+        x0 = np.zeros(self.shapes[i0], dtype=self.host[i0].dtype)
+        outs = self._infer_locked(x0)
+        for nm, arr in outs.items():
+            if not np.isfinite(arr).all():
+                raise RuntimeError('Output %s chua NaN/Inf' % nm)
+
+    def _build(self, trt, engine_path, onnx_sibling, logger):
+        loaded = self._load_and_alloc_locked(trt, engine_path, logger)
+        need_rebuild = not loaded
+        rebuild_reason = 'deserialize tra ve None'
+        if loaded:
+            try:
+                self._self_test_locked()
+            except Exception as exc:
+                need_rebuild = True
+                rebuild_reason = str(exc)
+
+        if need_rebuild and os.path.isfile(onnx_sibling):
+            print('[TRT] Engine %s khong chay duoc tren xe nay (%s) -> tu dong build lai FP16 tu %s...'
+                  % (engine_path, rebuild_reason, onnx_sibling))
+            self._release_buffers_locked()
+            import gc
+            gc.collect()
+            if _auto_build_trt_engine(onnx_sibling, engine_path):
+                loaded = self._load_and_alloc_locked(trt, engine_path, logger)
+                if loaded:
+                    self._self_test_locked()
+                    need_rebuild = False
+
+        if need_rebuild or self.engine is None:
+            trt_ver = getattr(trt, '__version__', '?')
+            raise RuntimeError(
+                'TensorRT %s khong chay duoc %s (%s). Hay chay tren chinh xe:\n'
+                '  python3 tools/setup_jetson_models.py --model road_fast --force'
+                % (trt_ver, engine_path, rebuild_reason))
 
     def _alloc(self, name, shape, dtype, is_input):
         idx = len(self.host)
@@ -636,8 +699,15 @@ class TensorRTEngine(object):
             bindings=self.bindings, stream_handle=stream_handle)
         if ok is False and hasattr(self.context, 'execute_v2'):
             ok = self.context.execute_v2(bindings=self.bindings)
+        if ok is False and hasattr(self.context, 'execute_async'):
+            try:
+                ok = self.context.execute_async(
+                    batch_size=1, bindings=self.bindings, stream_handle=stream_handle)
+            except TypeError:
+                pass
         if ok is False:
-            raise RuntimeError('TensorRT execute_async_v2/execute_v2 tra ve False')
+            raise RuntimeError('TensorRT execute_async_v2/execute_v2 tra ve False (shapes=%s)'
+                               % (self.shapes,))
 
     def _infer_locked(self, x):
         i0 = self.in_idx[0]

@@ -3702,7 +3702,7 @@ def test_tensorrt_engine_cudart_ctypes_fallback_without_pycuda():
 
         class _FakeExecCtxDrv(object):
             def execute_async_v2(self, bindings, stream_handle):
-                assert stream_handle == fake_drv.streams[0]
+                assert stream_handle == fake_drv.streams[-1]
                 inp = np.frombuffer(bytes(fake_drv.allocs[bindings[0]]), dtype=np.float32)
                 out_arr = (inp[:4] * 3.0 + 2.0).astype(np.float32)
                 fake_drv.allocs[bindings[1]][:] = out_arr.tobytes()
@@ -3730,6 +3730,38 @@ def test_tensorrt_engine_cudart_ctypes_fallback_without_pycuda():
         eng2.close()
         assert len(fake_drv.allocs) == 0 and fake_drv.destroyed == fake_drv.streams
         assert fake_drv.released == 1
+
+        # 3. Test auto-rebuild khi engine copy tu xe khac deserialize OK nhung execute_async_v2=False!
+        with open(eng_path, 'wb') as fh:
+            fh.write(b'WRONG_CAR_ENGINE')
+
+        class _BrokenExecCtx(object):
+            def execute_async_v2(self, bindings, stream_handle):
+                return False
+
+            def execute_v2(self, bindings):
+                return False
+
+        class _BrokenEngine(_FakeCudaEngine):
+            def create_execution_context(self):
+                return _BrokenExecCtx()
+
+        class _RuntimeRebuild(object):
+            def __init__(self, _logger):
+                pass
+
+            def deserialize_cuda_engine(self, raw):
+                if raw == b'WRONG_CAR_ENGINE':
+                    return _BrokenEngine()
+                return _FakeCudaEngineDrv() if raw == b'VALID_ENGINE' else None
+
+        fake_trt.Runtime = _RuntimeRebuild
+        before_builds = len(auto_built)
+        eng3 = lane_cnn.TensorRTEngine(eng_path)
+        assert len(auto_built) == before_builds + 1, 'Phai tu rebuild khi execute_async_v2=False'
+        out3 = eng3.infer(x)
+        assert np.allclose(out3['seg'], np.array([[[[5.0, 8.0], [11.0, 14.0]]]], dtype=np.float32))
+        eng3.close()
     finally:
         lane_cnn._CudaDriverRuntime._load_lib = old_load_drv
         lane_cnn._CudartRuntime._load_lib = old_load_lib
