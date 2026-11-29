@@ -96,12 +96,17 @@ def check_python_env():
     if not has_pycuda:
         sys.path.insert(0, os.path.join(ROOT, 'src'))
         try:
-            from jetracer_baseline.perception.lane_cnn import _CudartRuntime
-            _CudartRuntime()
-            print('  [ OK ] libcudart.so (ctypes fallback -> chay TensorRT KHONG can cai pycuda!)')
-        except Exception as exc:
-            print('  [THIEU] Ca pycuda lan libcudart.so deu khong nap duoc: %s' % exc)
-            ok_all = False
+            from jetracer_baseline.perception.lane_cnn import _CudaDriverRuntime
+            _CudaDriverRuntime()
+            print('  [ OK ] libcuda.so (CUDA Driver API ctypes -> chay TensorRT chuan da luong, KHONG can pycuda!)')
+        except Exception as drv_exc:
+            try:
+                from jetracer_baseline.perception.lane_cnn import _CudartRuntime
+                _CudartRuntime()
+                print('  [ OK ] libcudart.so (du phong sync execute_v2, libcuda=%s)' % drv_exc)
+            except Exception as exc:
+                print('  [THIEU] Ca pycuda, libcuda.so lan libcudart.so deu khong nap duoc: %s' % exc)
+                ok_all = False
     return ok_all
 
 
@@ -154,6 +159,10 @@ def verify_engine(config_rel):
         dummy = np.zeros((240, 320, 3), dtype=np.uint8)
         det.process(dummy, need_aux=True, compute_bev=False)
         has_3ch = det.road_guided
+        rl = getattr(det, 'last_road_logits', None)
+        rl_ok = (rl is not None and np.isfinite(rl).all() and float(np.max(np.abs(rl))) > 1e-4)
+        rl_info = ('min=%.2f max=%.2f pos=%d' % (float(rl.min()), float(rl.max()), int((rl > 0).sum()))
+                   if rl is not None else 'none')
         inf_times = []
         tot_times = []
         for _ in range(40):
@@ -165,10 +174,12 @@ def verify_engine(config_rel):
         tot_p50 = float(np.percentile(np.array(tot_times), 50))
         tot_p95 = float(np.percentile(np.array(tot_times), 95))
         fps_p50 = 1000.0 / max(tot_p50, 1e-6)
-        print('  [ OK ] Nap TensorRT OK | 3 kenh=%s | infer p50=%.2fms p95=%.2fms | '
+        print('  [ %s ] Nap TensorRT | 3 kenh=%s | Ch0(%s) | infer p50=%.2fms p95=%.2fms | '
               'tong p50=%.2fms p95=%.2fms (~%.1f FPS)'
-              % ('CO' if has_3ch else 'KHONG', inf_p50, inf_p95, tot_p50, tot_p95, fps_p50))
-        return has_3ch
+              % ('OK' if (has_3ch and rl_ok) else 'LOI',
+                 'CO' if has_3ch else 'KHONG', rl_info,
+                 inf_p50, inf_p95, tot_p50, tot_p95, fps_p50))
+        return has_3ch and rl_ok
     finally:
         det.close()
 

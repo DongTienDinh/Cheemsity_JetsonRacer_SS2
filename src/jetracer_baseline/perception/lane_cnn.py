@@ -74,6 +74,14 @@ _TRTEXEC_CANDIDATES = (
     '/usr/src/tensorrt/bin/trtexec',
     'trtexec',
 )
+_LIBCUDA_CANDIDATES = (
+    '/usr/lib/aarch64-linux-gnu/tegra/libcuda.so.1',
+    '/usr/lib/aarch64-linux-gnu/tegra/libcuda.so',
+    '/usr/lib/aarch64-linux-gnu/libcuda.so.1',
+    '/usr/lib/aarch64-linux-gnu/libcuda.so',
+    'libcuda.so.1',
+    'libcuda.so',
+)
 _CUDART_CANDIDATES = (
     '/usr/local/cuda/lib64/libcudart.so',
     '/usr/local/cuda-10.2/lib64/libcudart.so',
@@ -110,12 +118,163 @@ def _auto_build_trt_engine(onnx_path, engine_path, workspace_mb=256):
     return rc == 0 and os.path.isfile(engine_path)
 
 
-class _CudartRuntime(object):
-    """Boc CUDA Runtime C API (`libcudart.so`) qua ctypes — KHONG can cai `pycuda`.
+class _CudaDriverRuntime(object):
+    """Boc CUDA Driver C API (`libcuda.so`) qua ctypes — GIONG HET `pycuda.driver`!
 
-    `libcudart.so` co san 100% tren moi Jetson Nano JetPack -> sang Jetson moi
-    chi can pull code la chay duoc TensorRT FP16 ngay, khong can bien dich pycuda.
+    Tai sao PHAI dung `libcuda.so` (Driver API) thay vi `libcudart.so` (Runtime API):
+    `libnvinfer.so.7` (TensorRT 7.1.3 tren JetPack 4.5.1) lien ket tinh `libcudart_static.a`.
+    Neu tao stream / context bang `libcudart.so` dong roi truyen sang `execute_async_v2`
+    o luong camera khac, TensorRT se khong nhan context/stream do -> `execute_async_v2`
+    tra ve False im lang va output toan 0 (khong nhan dien mau xanh!).
+    Dung truc tiep `libcuda.so` (`cuDevicePrimaryCtxRetain` + `cuCtxPushCurrent_v2` +
+    `cuStreamCreate`) giong 100% `pycuda.driver` -> chay chuan o moi luong, KHONG can cai pycuda!
     """
+
+    def __init__(self, lib=None):
+        if lib is None:
+            lib = self._load_lib()
+        self._lib = lib
+        self._cuInit = self._sym('cuInit')
+        self._cuDeviceGet = self._sym('cuDeviceGet')
+        self._cuPrimaryCtxRetain = self._sym('cuDevicePrimaryCtxRetain')
+        self._cuPrimaryCtxRelease = self._sym(
+            'cuDevicePrimaryCtxRelease_v2', 'cuDevicePrimaryCtxRelease')
+        self._cuCtxPush = self._sym('cuCtxPushCurrent_v2', 'cuCtxPushCurrent')
+        self._cuCtxPop = self._sym('cuCtxPopCurrent_v2', 'cuCtxPopCurrent')
+        self._cuMemAlloc = self._sym('cuMemAlloc_v2', 'cuMemAlloc')
+        self._cuMemFree = self._sym('cuMemFree_v2', 'cuMemFree')
+        self._cuStreamCreate = self._sym('cuStreamCreate')
+        self._cuStreamDestroy = self._sym('cuStreamDestroy_v2', 'cuStreamDestroy')
+        self._cuStreamSync = self._sym('cuStreamSynchronize')
+        self._cuMemcpyHtoDAsync = self._sym('cuMemcpyHtoDAsync_v2', 'cuMemcpyHtoDAsync')
+        self._cuMemcpyDtoHAsync = self._sym('cuMemcpyDtoHAsync_v2', 'cuMemcpyDtoHAsync')
+
+        self._cuInit.argtypes = [ctypes.c_uint]
+        self._cuInit.restype = ctypes.c_int
+        self._cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        self._cuDeviceGet.restype = ctypes.c_int
+        self._cuPrimaryCtxRetain.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+        self._cuPrimaryCtxRetain.restype = ctypes.c_int
+        self._cuPrimaryCtxRelease.argtypes = [ctypes.c_int]
+        self._cuPrimaryCtxRelease.restype = ctypes.c_int
+        self._cuCtxPush.argtypes = [ctypes.c_void_p]
+        self._cuCtxPush.restype = ctypes.c_int
+        self._cuCtxPop.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        self._cuCtxPop.restype = ctypes.c_int
+        self._cuMemAlloc.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+        self._cuMemAlloc.restype = ctypes.c_int
+        self._cuMemFree.argtypes = [ctypes.c_uint64]
+        self._cuMemFree.restype = ctypes.c_int
+        self._cuStreamCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
+        self._cuStreamCreate.restype = ctypes.c_int
+        self._cuStreamDestroy.argtypes = [ctypes.c_void_p]
+        self._cuStreamDestroy.restype = ctypes.c_int
+        self._cuStreamSync.argtypes = [ctypes.c_void_p]
+        self._cuStreamSync.restype = ctypes.c_int
+        self._cuMemcpyHtoDAsync.argtypes = [
+            ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        self._cuMemcpyHtoDAsync.restype = ctypes.c_int
+        self._cuMemcpyDtoHAsync.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p]
+        self._cuMemcpyDtoHAsync.restype = ctypes.c_int
+
+        self._dev_handle = None
+        self._ctx_handle = None
+
+    def _sym(self, *names):
+        for name in names:
+            fn = getattr(self._lib, name, None)
+            if fn is not None:
+                return fn
+        raise ImportError('Khong tim thay symbol %s trong libcuda.so' % (names,))
+
+    @staticmethod
+    def _load_lib():
+        found = ctypes.util.find_library('cuda')
+        cands = list(_LIBCUDA_CANDIDATES) + ([found] if found else [])
+        last_err = None
+        for name in cands:
+            try:
+                return ctypes.CDLL(name)
+            except OSError as exc:
+                last_err = exc
+        raise ImportError('Khong nap duoc libcuda.so: %s' % last_err)
+
+    def _check(self, err, fn_name):
+        if int(err) != 0:
+            raise RuntimeError('CUDA Driver %s that bai (ma loi %d)' % (fn_name, int(err)))
+
+    def init_context(self, dev_ordinal=0):
+        self._check(self._cuInit(0), 'cuInit')
+        dev = ctypes.c_int()
+        self._check(self._cuDeviceGet(ctypes.byref(dev), int(dev_ordinal)), 'cuDeviceGet')
+        ctx = ctypes.c_void_p()
+        self._check(
+            self._cuPrimaryCtxRetain(ctypes.byref(ctx), dev.value),
+            'cuDevicePrimaryCtxRetain')
+        self._dev_handle = int(dev.value)
+        self._ctx_handle = int(ctx.value)
+
+    def push(self):
+        self._check(self._cuCtxPush(ctypes.c_void_p(self._ctx_handle)), 'cuCtxPushCurrent')
+
+    def pop(self):
+        popped = ctypes.c_void_p()
+        self._cuCtxPop(ctypes.byref(popped))
+
+    def detach(self):
+        if self._dev_handle is not None:
+            try:
+                self._cuPrimaryCtxRelease(int(self._dev_handle))
+            except Exception:
+                pass
+            self._dev_handle = None
+            self._ctx_handle = None
+
+    def malloc(self, nbytes):
+        dptr = ctypes.c_uint64()
+        self._check(self._cuMemAlloc(ctypes.byref(dptr), int(nbytes)), 'cuMemAlloc')
+        return int(dptr.value)
+
+    def free(self, ptr_int):
+        if ptr_int:
+            self._cuMemFree(ctypes.c_uint64(int(ptr_int)))
+
+    def create_stream(self):
+        stream = ctypes.c_void_p()
+        self._check(self._cuStreamCreate(ctypes.byref(stream), 0), 'cuStreamCreate')
+        return int(stream.value)
+
+    def destroy_stream(self, stream_int):
+        if stream_int:
+            self._cuStreamDestroy(ctypes.c_void_p(int(stream_int)))
+
+    def sync_stream(self, stream_int):
+        self._check(self._cuStreamSync(ctypes.c_void_p(int(stream_int))), 'cuStreamSynchronize')
+
+    def memcpy_htod_async(self, dst_dev_int, host_arr, stream_int):
+        self._check(
+            self._cuMemcpyHtoDAsync(
+                ctypes.c_uint64(int(dst_dev_int)),
+                ctypes.c_void_p(int(host_arr.ctypes.data)),
+                int(host_arr.nbytes),
+                ctypes.c_void_p(int(stream_int)),
+            ),
+            'cuMemcpyHtoDAsync')
+
+    def memcpy_dtoh_async(self, host_arr, src_dev_int, stream_int):
+        self._check(
+            self._cuMemcpyDtoHAsync(
+                ctypes.c_void_p(int(host_arr.ctypes.data)),
+                ctypes.c_uint64(int(src_dev_int)),
+                int(host_arr.nbytes),
+                ctypes.c_void_p(int(stream_int)),
+            ),
+            'cuMemcpyDtoHAsync')
+
+
+class _CudartRuntime(object):
+    """Du phong cap 2: CUDA Runtime C API (`libcudart.so`) dung default stream 0 + execute_v2."""
 
     HTOD = 1
     DTOH = 2
@@ -229,6 +388,7 @@ class TensorRTEngine(object):
                 % exc)
 
         cuda = None
+        cudrv = None
         cudart = None
         try:
             import pycuda.driver as cuda
@@ -236,14 +396,19 @@ class TensorRTEngine(object):
             cuda.init()
         except ImportError as pycuda_exc:
             try:
-                cudart = _CudartRuntime()
-                cudart.init_context(0)
-                print('[TRT] Khong co pycuda -> dung truc tiep libcudart.so (ctypes, khong can cai them).')
-            except Exception as rt_exc:
-                raise ImportError(
-                    'Khong co pycuda (%s) va khong nap duoc libcudart.so (%s).\n'
-                    'Tren laptop: dat lane.cnn.backend=onnx hoac de trong lane.cnn.engine.'
-                    % (pycuda_exc, rt_exc))
+                cudrv = _CudaDriverRuntime()
+                cudrv.init_context(0)
+                print('[TRT] Khong co pycuda -> dung truc tiep libcuda.so (Driver API ctypes, chuan da luong).')
+            except Exception as drv_exc:
+                try:
+                    cudart = _CudartRuntime()
+                    cudart.init_context(0)
+                    print('[TRT] Dung du phong libcudart.so (sync execute_v2).')
+                except Exception as rt_exc:
+                    raise ImportError(
+                        'Khong co pycuda (%s), libcuda.so (%s), va libcudart.so (%s).\n'
+                        'Tren laptop: dat lane.cnn.backend=onnx hoac de trong lane.cnn.engine.'
+                        % (pycuda_exc, drv_exc, rt_exc))
 
         onnx_sibling = os.path.splitext(engine_path)[0] + '.onnx'
         if not os.path.isfile(engine_path):
@@ -256,6 +421,7 @@ class TensorRTEngine(object):
 
         import threading
         self._cuda = cuda
+        self._cudrv = cudrv
         self._cudart = cudart
         self._ctx = cuda.Device(0).retain_primary_context() if cuda is not None else None
         self._closed = False
@@ -276,6 +442,16 @@ class TensorRTEngine(object):
                     self._build(trt, engine_path, onnx_sibling, logger)
                 finally:
                     self._ctx.pop()
+            except BaseException:
+                self.close()
+                raise
+        elif self._cudrv is not None:
+            self._cudrv.push()
+            try:
+                try:
+                    self._build(trt, engine_path, onnx_sibling, logger)
+                finally:
+                    self._cudrv.pop()
             except BaseException:
                 self.close()
                 raise
@@ -321,6 +497,8 @@ class TensorRTEngine(object):
             raise RuntimeError('Engine khong co du input/output: %s' % self.names)
         if self._cuda is not None:
             self.stream = self._cuda.Stream()
+        elif self._cudrv is not None:
+            self.stream = self._cudrv.create_stream()
         else:
             self.stream = self._cudart.create_stream()
         self.bindings = [int(d) for d in self.dev]
@@ -331,6 +509,9 @@ class TensorRTEngine(object):
         if self._cuda is not None:
             host = self._cuda.pagelocked_empty(n_elems, dtype)
             dev = self._cuda.mem_alloc(host.nbytes)
+        elif self._cudrv is not None:
+            host = np.empty(n_elems, dtype=dtype)
+            dev = self._cudrv.malloc(host.nbytes)
         else:
             host = np.empty(n_elems, dtype=dtype)
             dev = self._cudart.malloc(host.nbytes)
@@ -343,10 +524,10 @@ class TensorRTEngine(object):
     def infer(self, x):
         """x: float32 (1,3,H,W) lien tuc -> dict {ten: mang}.
 
-        An toan da luong cho ca PyCUDA lan libcudart.so (ctypes).
+        An toan da luong cho ca PyCUDA, libcuda.so (Driver API) lan libcudart.so.
         """
         with self._lock:
-            if self._closed or (self._ctx is None and self._cudart is None):
+            if self._closed or (self._ctx is None and self._cudrv is None and self._cudart is None):
                 raise RuntimeError('TensorRTEngine da dong')
             if self._ctx is not None:
                 self._ctx.push()
@@ -354,11 +535,17 @@ class TensorRTEngine(object):
                     return self._infer_locked(x)
                 finally:
                     self._ctx.pop()
+            if self._cudrv is not None:
+                self._cudrv.push()
+                try:
+                    return self._infer_locked(x)
+                finally:
+                    self._cudrv.pop()
             self._cudart.set_device(0)
             return self._infer_locked(x)
 
     def close(self):
-        """Giai phong buffer GPU/TRT an toan cho ca PyCUDA lan libcudart."""
+        """Giai phong buffer GPU/TRT an toan cho ca PyCUDA, libcuda.so va libcudart.so."""
         with self._lock:
             if self._closed:
                 return
@@ -384,6 +571,36 @@ class TensorRTEngine(object):
                 except Exception:
                     pass
                 return
+            if self._cudrv is not None:
+                try:
+                    self._cudrv.push()
+                    try:
+                        self.context = None
+                        self.engine = None
+                        for ptr in self.dev:
+                            try:
+                                self._cudrv.free(ptr)
+                            except Exception:
+                                pass
+                        if self.stream:
+                            try:
+                                self._cudrv.destroy_stream(self.stream)
+                            except Exception:
+                                pass
+                    finally:
+                        self._cudrv.pop()
+                except Exception:
+                    pass
+                try:
+                    self._cudrv.detach()
+                except Exception:
+                    pass
+                self.stream = None
+                self.dev = []
+                self.host = []
+                self.bindings = []
+                self._cudrv = None
+                return
             if self._cudart is not None:
                 try:
                     self._cudart.set_device(0)
@@ -407,34 +624,50 @@ class TensorRTEngine(object):
                 self.bindings = []
                 self._cudart = None
 
+    def _run_trt_exec(self, stream_handle):
+        if self._new_api:
+            for nm, d in zip(self.names, self.dev):
+                self.context.set_tensor_address(nm, int(d))
+            ok = self.context.execute_async_v3(stream_handle=stream_handle)
+            if ok is False:
+                raise RuntimeError('TensorRT execute_async_v3 tra ve False')
+            return
+        ok = self.context.execute_async_v2(
+            bindings=self.bindings, stream_handle=stream_handle)
+        if ok is False and hasattr(self.context, 'execute_v2'):
+            ok = self.context.execute_v2(bindings=self.bindings)
+        if ok is False:
+            raise RuntimeError('TensorRT execute_async_v2/execute_v2 tra ve False')
+
     def _infer_locked(self, x):
         i0 = self.in_idx[0]
         np.copyto(self.host[i0], x.ravel())
         if self._cuda is not None:
             cuda = self._cuda
             cuda.memcpy_htod_async(self.dev[i0], self.host[i0], self.stream)
-            stream_handle = self.stream.handle
-            if self._new_api:
-                for nm, d in zip(self.names, self.dev):
-                    self.context.set_tensor_address(nm, int(d))
-                self.context.execute_async_v3(stream_handle=stream_handle)
-            else:
-                self.context.execute_async_v2(bindings=self.bindings,
-                                              stream_handle=stream_handle)
+            self._run_trt_exec(self.stream.handle)
             for i in self.out_idx:
                 cuda.memcpy_dtoh_async(self.host[i], self.dev[i], self.stream)
             self.stream.synchronize()
+        elif self._cudrv is not None:
+            drv = self._cudrv
+            drv.memcpy_htod_async(self.dev[i0], self.host[i0], self.stream)
+            self._run_trt_exec(int(self.stream))
+            for i in self.out_idx:
+                drv.memcpy_dtoh_async(self.host[i], self.dev[i], self.stream)
+            drv.sync_stream(self.stream)
         else:
             rt = self._cudart
             rt.memcpy_htod_async(self.dev[i0], self.host[i0], self.stream)
-            stream_handle = int(self.stream)
-            if self._new_api:
-                for nm, d in zip(self.names, self.dev):
-                    self.context.set_tensor_address(nm, int(d))
-                self.context.execute_async_v3(stream_handle=stream_handle)
+            rt.sync_stream(self.stream)
+            # Dung execute_v2 (hoac default stream 0) de tranh lech cudaStream_t
+            # giua libcudart.so dong va libcudart_static.a ben trong libnvinfer.so
+            if not self._new_api and hasattr(self.context, 'execute_v2'):
+                ok = self.context.execute_v2(bindings=self.bindings)
+                if ok is False:
+                    raise RuntimeError('TensorRT execute_v2 tra ve False')
             else:
-                self.context.execute_async_v2(bindings=self.bindings,
-                                              stream_handle=stream_handle)
+                self._run_trt_exec(0)
             for i in self.out_idx:
                 rt.memcpy_dtoh_async(self.host[i], self.dev[i], self.stream)
             rt.sync_stream(self.stream)
@@ -584,8 +817,13 @@ class CnnLaneDetector(object):
         """Lan suy dien dau tien cua TensorRT ton hang tram ms. Dot no o day,
         khong phai o frame dau tien cua luot thi."""
         x = np.zeros((1, 3, IN_H, IN_W), np.float32)
+        out = None
         for _ in range(n):
-            self.engine.infer(x)
+            out = self.engine.infer(x)
+        if out:
+            first = list(out.values())[0]
+            if not np.isfinite(first).all() or float(np.max(np.abs(first))) == 0.0:
+                print('[TRT CANH BAO] Output warmup toan 0/NaN (shape=%s)!' % (first.shape,))
 
     def _build_bev_lut(self):
         """Tinh truoc bang tra cuu tu tung pixel 64x128 sang band BEV (0..9) va x_bev.

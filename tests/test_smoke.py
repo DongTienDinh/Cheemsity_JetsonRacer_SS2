@@ -3527,7 +3527,7 @@ def test_tensorrt_engine_cudart_ctypes_fallback_without_pycuda():
 
         def execute_async_v2(self, bindings, stream_handle):
             self.calls += 1
-            assert stream_handle == fake_lib.streams_created[0]
+            assert stream_handle == 0
             # Doc input tu GPU buffer 0, nhan 2.0 + 1.0 roi ghi vao GPU buffer 1
             inp = np.frombuffer(bytes(fake_lib.allocs[bindings[0]]), dtype=np.float32)
             out = (inp[:4] * 2.0 + 1.0).astype(np.float32)
@@ -3581,6 +3581,7 @@ def test_tensorrt_engine_cudart_ctypes_fallback_without_pycuda():
     old_trt = sys.modules.get('tensorrt')
     old_pycuda = sys.modules.get('pycuda')
     old_pycuda_drv = sys.modules.get('pycuda.driver')
+    old_load_drv = lane_cnn._CudaDriverRuntime._load_lib
     old_load_lib = lane_cnn._CudartRuntime._load_lib
     old_auto_build = lane_cnn._auto_build_trt_engine
 
@@ -3590,29 +3591,147 @@ def test_tensorrt_engine_cudart_ctypes_fallback_without_pycuda():
             fh.write(b'VALID_ENGINE')
         return True
 
+    def _no_libcuda():
+        raise ImportError('no libcuda in test')
+
     try:
         sys.modules['tensorrt'] = fake_trt
         sys.modules['pycuda'] = None
         sys.modules['pycuda.driver'] = None
+        lane_cnn._CudaDriverRuntime._load_lib = staticmethod(_no_libcuda)
         lane_cnn._CudartRuntime._load_lib = staticmethod(lambda: fake_lib)
         lane_cnn._auto_build_trt_engine = _fake_auto_build
 
-        # Engine chua ton tai -> phai tu goi _auto_build_trt_engine roi nap qua libcudart
+        # 1. Test du phong cap 2 (libcudart.so + default stream 0)
         eng = lane_cnn.TensorRTEngine(eng_path)
         assert len(auto_built) == 1
-        assert eng._cuda is None and eng._cudart is not None
+        assert eng._cuda is None and eng._cudrv is None and eng._cudart is not None
         assert 0 in fake_lib.freed  # cudaFree(0) khoi tao primary context
 
         x = np.array([[[[1.0, 2.0], [3.0, 4.0]]]], dtype=np.float32)
         out = eng.infer(x)
         assert 'seg' in out and out['seg'].shape == (1, 1, 2, 2)
         assert np.allclose(out['seg'], np.array([[[[3.0, 5.0], [7.0, 9.0]]]], dtype=np.float32))
-        assert fake_lib.syncs == 1
+        assert fake_lib.syncs >= 1
 
         eng.close()
         assert len(fake_lib.allocs) == 0
         assert fake_lib.streams_destroyed == fake_lib.streams_created
+
+        # 2. Test du phong cap 1 uu tien: libcuda.so Driver API (push/pop context da luong!)
+        class _FakeLibcuda(object):
+            def __init__(self):
+                self.allocs = {}
+                self.next_ptr = 0x2000
+                self.pushes = 0
+                self.pops = 0
+                self.released = 0
+                self.streams = []
+                self.destroyed = []
+                self.syncs = 0
+                self.cuInit = _WrapFn(lambda _f: 0)
+                self.cuDeviceGet = _WrapFn(self._dev_get)
+                self.cuDevicePrimaryCtxRetain = _WrapFn(self._retain)
+                self.cuDevicePrimaryCtxRelease = _WrapFn(self._release)
+                self.cuCtxPushCurrent_v2 = _WrapFn(self._push)
+                self.cuCtxPopCurrent_v2 = _WrapFn(self._pop)
+                self.cuMemAlloc_v2 = _WrapFn(self._alloc)
+                self.cuMemFree_v2 = _WrapFn(self._free)
+                self.cuStreamCreate = _WrapFn(self._s_create)
+                self.cuStreamDestroy_v2 = _WrapFn(self._s_destroy)
+                self.cuStreamSynchronize = _WrapFn(self._s_sync)
+                self.cuMemcpyHtoDAsync_v2 = _WrapFn(self._htod)
+                self.cuMemcpyDtoHAsync_v2 = _WrapFn(self._dtoh)
+
+            def _dev_get(self, ref, _ord):
+                ref._obj.value = 0
+                return 0
+
+            def _retain(self, ref, _dev):
+                ref._obj.value = 0xCAFE
+                return 0
+
+            def _release(self, _dev):
+                self.released += 1
+                return 0
+
+            def _push(self, _ctx):
+                self.pushes += 1
+                return 0
+
+            def _pop(self, _ref):
+                self.pops += 1
+                return 0
+
+            def _alloc(self, ref, nbytes):
+                addr = self.next_ptr
+                self.next_ptr += 0x1000
+                self.allocs[addr] = bytearray(int(nbytes))
+                ref._obj.value = addr
+                return 0
+
+            def _free(self, ptr):
+                self.allocs.pop(int(ptr.value), None)
+                return 0
+
+            def _s_create(self, ref, _flags):
+                h = 0xA000 + len(self.streams)
+                self.streams.append(h)
+                ref._obj.value = h
+                return 0
+
+            def _s_destroy(self, s):
+                self.destroyed.append(int(s.value))
+                return 0
+
+            def _s_sync(self, _s):
+                self.syncs += 1
+                return 0
+
+            def _htod(self, dst, src, nbytes, _s):
+                n = int(nbytes)
+                self.allocs[int(dst.value)][:] = ctypes.string_at(int(src.value), n)
+                return 0
+
+            def _dtoh(self, dst, src, nbytes, _s):
+                n = int(nbytes)
+                ctypes.memmove(int(dst.value), bytes(self.allocs[int(src.value)][:n]), n)
+                return 0
+
+        fake_drv = _FakeLibcuda()
+
+        class _FakeExecCtxDrv(object):
+            def execute_async_v2(self, bindings, stream_handle):
+                assert stream_handle == fake_drv.streams[0]
+                inp = np.frombuffer(bytes(fake_drv.allocs[bindings[0]]), dtype=np.float32)
+                out_arr = (inp[:4] * 3.0 + 2.0).astype(np.float32)
+                fake_drv.allocs[bindings[1]][:] = out_arr.tobytes()
+                return True
+
+        class _FakeCudaEngineDrv(_FakeCudaEngine):
+            def create_execution_context(self):
+                return _FakeExecCtxDrv()
+
+        class _FakeRuntimeDrv(object):
+            def __init__(self, _logger):
+                pass
+
+            def deserialize_cuda_engine(self, raw):
+                return _FakeCudaEngineDrv() if raw == b'VALID_ENGINE' else None
+
+        fake_trt.Runtime = _FakeRuntimeDrv
+        lane_cnn._CudaDriverRuntime._load_lib = staticmethod(lambda: fake_drv)
+
+        eng2 = lane_cnn.TensorRTEngine(eng_path)
+        assert eng2._cuda is None and eng2._cudrv is not None and eng2._cudart is None
+        out2 = eng2.infer(x)
+        assert np.allclose(out2['seg'], np.array([[[[5.0, 8.0], [11.0, 14.0]]]], dtype=np.float32))
+        assert fake_drv.pushes == fake_drv.pops and fake_drv.pushes >= 2
+        eng2.close()
+        assert len(fake_drv.allocs) == 0 and fake_drv.destroyed == fake_drv.streams
+        assert fake_drv.released == 1
     finally:
+        lane_cnn._CudaDriverRuntime._load_lib = old_load_drv
         lane_cnn._CudartRuntime._load_lib = old_load_lib
         lane_cnn._auto_build_trt_engine = old_auto_build
         if old_trt is None:
