@@ -40,6 +40,7 @@ import ctypes
 import ctypes.util
 import os
 import subprocess
+import sys
 import time
 
 import cv2
@@ -105,17 +106,53 @@ def _auto_build_trt_engine(onnx_path, engine_path, workspace_mb=256):
     out_dir = os.path.dirname(os.path.abspath(engine_path))
     if out_dir and not os.path.isdir(out_dir):
         os.makedirs(out_dir)
-    cmd = [
-        trtexec,
-        '--onnx=%s' % onnx_path,
-        '--fp16',
-        '--workspace=%d' % int(workspace_mb),
-        '--saveEngine=%s' % engine_path,
-    ]
-    print('[TRT] Khong thay/khac ban %s -> tu dong build FP16 tu %s (mat ~1-2 phut)...'
-          % (engine_path, onnx_path))
-    rc = subprocess.call(cmd)
-    return rc == 0 and os.path.isfile(engine_path)
+    tmp_path = engine_path + '.tmp'
+    ws_list = [int(workspace_mb)]
+    if int(workspace_mb) > 128:
+        ws_list.append(128)
+    last_tail = ''
+    for ws in ws_list:
+        cmd = [
+            trtexec,
+            '--onnx=%s' % onnx_path,
+            '--fp16',
+            '--workspace=%d' % ws,
+            '--saveEngine=%s' % tmp_path,
+        ]
+        print('[TRT] Dang build FP16 %s tu %s (workspace=%dMB, doi ~1-2 phut)...'
+              % (engine_path, onnx_path, ws))
+        sys.stdout.flush()
+        t0 = time.time()
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            out_bytes, _ = proc.communicate()
+            rc = proc.returncode
+        except Exception as exc:
+            print('[TRT] Loi goi trtexec: %s' % exc)
+            sys.stdout.flush()
+            return False
+        dt = time.time() - t0
+        if rc == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+            os.replace(tmp_path, engine_path)
+            kb = os.path.getsize(engine_path) / 1024.0
+            print('[TRT] Build xong %s (%.1f KB trong %.1fs)' % (engine_path, kb, dt))
+            sys.stdout.flush()
+            return True
+        try:
+            if os.path.isfile(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        text = out_bytes.decode('utf-8', 'replace') if out_bytes else ''
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        last_tail = '\n  '.join(lines[-12:])
+        print('[TRT] trtexec that bai (rc=%d, workspace=%dMB sau %.1fs)' % (rc, ws, dt))
+        sys.stdout.flush()
+    if last_tail:
+        print('[TRT] Chi tiet loi trtexec:\n  ' + last_tail)
+        sys.stdout.flush()
+    return False
 
 
 class _CudaDriverRuntime(object):
@@ -528,13 +565,15 @@ class TensorRTEngine(object):
         return True
 
     def _self_test_locked(self):
-        """Chay thu 1 frame 0 de phat hien engine copy tu xe khac (deserialize OK nhung execute=False)."""
+        """Chay thu 1 frame 0 de phat hien engine copy tu xe khac (execute=False hoac toan 0)."""
         i0 = self.in_idx[0]
         x0 = np.zeros(self.shapes[i0], dtype=self.host[i0].dtype)
         outs = self._infer_locked(x0)
         for nm, arr in outs.items():
             if not np.isfinite(arr).all():
                 raise RuntimeError('Output %s chua NaN/Inf' % nm)
+            if float(np.max(np.abs(arr))) == 0.0:
+                raise RuntimeError('Output %s toan 0 (khong co tin hieu Ch0)' % nm)
 
     def _build(self, trt, engine_path, onnx_sibling, logger):
         loaded = self._load_and_alloc_locked(trt, engine_path, logger)
@@ -550,6 +589,7 @@ class TensorRTEngine(object):
         if need_rebuild and os.path.isfile(onnx_sibling):
             print('[TRT] Engine %s khong chay duoc tren xe nay (%s) -> tu dong build lai FP16 tu %s...'
                   % (engine_path, rebuild_reason, onnx_sibling))
+            sys.stdout.flush()
             self._release_buffers_locked()
             import gc
             gc.collect()
