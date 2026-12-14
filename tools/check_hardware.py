@@ -55,7 +55,7 @@ def check_python():
               'interpreter; chay tools/check_py36.py truoc khi dong bo code.' % WARN)
 
     ok = True
-    for name in ('numpy', 'cv2', 'yaml'):
+    for name in ('numpy', 'cv2'):
         try:
             mod = __import__(name)
             ver_s = getattr(mod, '__version__', '?')
@@ -63,6 +63,12 @@ def check_python():
         except ImportError as exc:
             print('%s %-6s %s' % (FAIL, name, exc))
             ok = False
+    try:
+        mod = __import__('yaml')
+        ver_s = getattr(mod, '__version__', '?')
+        print('%s %-6s %s' % (PASS, 'yaml', ver_s))
+    except ImportError:
+        print('%s yaml   chua cai - tu dong dung bo doc YAML tich hop trong config.py' % WARN)
 
     try:
         import cv2
@@ -409,6 +415,8 @@ def main(argv=None):
     parser.add_argument('--override', action='append', default=[], help='Profile YAML, ap theo thu tu')
     parser.add_argument('--out', default='reports')
     parser.add_argument('--skip-camera', action='store_true')
+    parser.add_argument('--allow-any-power', action='store_true',
+                        help='Chi canh bao neu chua o 5W (khong chan buoc mo camera/UI)')
     parser.add_argument('--actuator', action='store_true',
                         help='Chay buoc 5 (servo + dong co)')
     parser.add_argument('--wheels-are-lifted', action='store_true',
@@ -482,7 +490,8 @@ def main(argv=None):
         mark = 'chua chay' if value is None else ('OK' if value else 'LOI')
         print('  %-9s : %s' % (name, mark))
 
-    blocking = [k for k, v in results.items() if v is False]
+    blocking = [k for k, v in results.items()
+                if v is False and not (args.allow_any_power and k == 'power')]
     if blocking:
         print('')
         print('Can xu ly: %s' % ', '.join(sorted(blocking)))

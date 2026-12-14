@@ -3811,6 +3811,178 @@ def test_tensorrt_engine_cudart_ctypes_fallback_without_pycuda():
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def test_simple_ui_jpg_capture_and_snap():
+    """Giao dien simple=True co san nut GHI ANH JPG + CHUP 1 ANH, khong can tay cam."""
+    import glob
+    import json
+    import types
+    from jetracer_baseline.tuning_ui import LaneTuningUI
+    from tools import check_hardware
+
+    # 1. check_hardware.check_python() van PASS khi chua cai PyYAML (zero-install Jetson)
+    old_yaml = sys.modules.get('yaml')
+    sys.modules['yaml'] = None
+    try:
+        assert check_hardware.check_python() is True
+    finally:
+        if old_yaml is None:
+            sys.modules.pop('yaml', None)
+        else:
+            sys.modules['yaml'] = old_yaml
+
+    # 2. Ca hai notebook deu la JSON hop le
+    for nb_name in ('tune_lane.ipynb', 'collect_drive.ipynb'):
+        with io.open(os.path.join(ROOT, nb_name), 'r', encoding='utf-8') as fh:
+            nb = json.load(fh)
+        assert isinstance(nb.get('cells'), list) and len(nb['cells']) >= 3
+
+    # 3. Test nut GHI ANH JPG va CHUP 1 ANH ngay trong simple=True
+    class FakeWidget(object):
+        def __init__(self, value=None, description='', **kwargs):
+            self.value = value
+            self.description = description
+            self.disabled = False
+            self._observers = []
+            for key, item in kwargs.items():
+                setattr(self, key, item)
+
+        def observe(self, callback, names=None):
+            self._observers.append(callback)
+
+    class FakeLayout(object):
+        def __init__(self, **kwargs):
+            self.options = kwargs
+
+    class FakeButton(FakeWidget):
+        def __init__(self, *args, **kwargs):
+            FakeWidget.__init__(self, *args, **kwargs)
+            self._callbacks = []
+
+        def on_click(self, callback):
+            self._callbacks.append(callback)
+
+    class FakeOutput(FakeWidget):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, _exc_type, _exc_value, _traceback):
+            return False
+
+    class FakeController(FakeWidget):
+        def __init__(self, index=0):
+            FakeWidget.__init__(self)
+            self.index = index
+            self.connected = False
+            self.axes = []
+            self.buttons = []
+
+    class FakeBox(FakeWidget):
+        def __init__(self, children):
+            FakeWidget.__init__(self)
+            self.children = children
+
+    class FakeTab(FakeBox):
+        def set_title(self, _idx, _title):
+            pass
+
+    fake_widgets = types.ModuleType('ipywidgets.widgets')
+    fake_widgets.Controller = FakeController
+    fake_widgets.Image = FakeWidget
+    fake_widgets.Output = FakeOutput
+    fake_widgets.HTML = FakeWidget
+    fake_widgets.Text = FakeWidget
+    fake_widgets.BoundedIntText = FakeWidget
+    fake_widgets.BoundedFloatText = FakeWidget
+    fake_widgets.Checkbox = FakeWidget
+    fake_widgets.Dropdown = FakeWidget
+    fake_widgets.IntSlider = FakeWidget
+    fake_widgets.FloatSlider = FakeWidget
+    fake_widgets.Button = FakeButton
+    fake_widgets.Layout = FakeLayout
+    fake_widgets.HBox = FakeBox
+    fake_widgets.VBox = FakeBox
+    fake_widgets.Tab = FakeTab
+    fake_package = types.ModuleType('ipywidgets')
+    fake_package.widgets = fake_widgets
+
+    old_package = sys.modules.get('ipywidgets')
+    old_widgets = sys.modules.get('ipywidgets.widgets')
+    sys.modules['ipywidgets'] = fake_package
+    sys.modules['ipywidgets.widgets'] = fake_widgets
+
+    workdir = tempfile.mkdtemp(prefix='ui_jpg_cap_')
+    ui = None
+    try:
+        ui = LaneTuningUI(
+            config_path=CONFIG, source_kind='synthetic',
+            driver_kind='dryrun', record_dir=workdir, data_root=workdir,
+            control_hz=20.0, simple=True)
+        ui.log_dir = workdir
+
+        # Kiem tra widget simple co chua du 4 dieu khien thu anh JPG
+        root_box = ui.widget()
+        found = set()
+
+        def _walk(node):
+            found.add(node)
+            for child in getattr(node, 'children', ()) or ():
+                _walk(child)
+
+        _walk(root_box)
+        for ctrl in (ui.session_name, ui.sample_hz, ui.btn_data, ui.btn_snap):
+            assert ctrl in found, 'Thieu widget thu anh trong simple=True: %r' % (ctrl,)
+
+        ui.session_name.value = 'test_label'
+        ui.sample_hz.value = 10.0
+        ui._on_open()
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            with ui._snap_lock:
+                ready = ui._last_raw_frame is not None
+            if ready:
+                break
+            time.sleep(0.02)
+        assert ready, 'Camera khong tra frame cho _last_raw_frame'
+
+        # Chup 1 anh bang nut CHUP 1 ANH (khong can tay cam, khong can ARM)
+        ui._on_snap()
+        snap_files = glob.glob(os.path.join(workdir, 'test_label_snap', 'images', 'snap_*.jpg'))
+        assert len(snap_files) == 1, 'Expected 1 snap jpg, got %r' % (snap_files,)
+        snap_img = cv2.imread(snap_files[0])
+        assert snap_img is not None and snap_img.shape[:2] == (480, 640)
+
+        # Ghi lien tuc bang nut GHI ANH JPG (khong can tay cam, khong can ARM)
+        ui._on_data()
+        assert ui._writer is not None
+        session_dir = ui._writer.session_dir
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if ui._writer is not None and ui._writer.count >= 2:
+                break
+            time.sleep(0.02)
+        ui._on_data()  # dung ghi
+        assert ui._writer is None
+        jpgs = sorted(glob.glob(os.path.join(session_dir, 'images', 'frame_*.jpg')))
+        assert len(jpgs) >= 2, 'Expected >=2 continuous jpgs, got %r' % (jpgs,)
+        im0 = cv2.imread(jpgs[0])
+        assert im0 is not None and im0.shape[:2] == (480, 640)
+
+        ui.close()
+        ui = None
+    finally:
+        if ui is not None:
+            ui.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+        if old_package is None:
+            sys.modules.pop('ipywidgets', None)
+        else:
+            sys.modules['ipywidgets'] = old_package
+        if old_widgets is None:
+            sys.modules.pop('ipywidgets.widgets', None)
+        else:
+            sys.modules['ipywidgets.widgets'] = old_widgets
+
+
 if __name__ == '__main__':
     failures = 0
     for name, fn in sorted(list(globals().items())):

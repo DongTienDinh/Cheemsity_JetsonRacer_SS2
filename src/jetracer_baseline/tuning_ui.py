@@ -41,7 +41,8 @@ from .control.pure_pursuit import RoadPurePursuitController
 from .perception import build_lane_detector
 from .perception.lane import LaneResult
 from .manual_collection import (
-    DatasetSessionWriter, shape_steering, shape_throttle, slew_towards)
+    DatasetSessionWriter, _safe_session_name, shape_steering, shape_throttle,
+    slew_towards)
 from .perception.shading import ShadingCorrector
 from .recorder import FrameRecorder
 
@@ -950,6 +951,9 @@ class LaneTuningUI(object):
         self._writer = None
         self._writer_lock = threading.Lock()
         self._last_sample = 0.0
+        self._snap_lock = threading.Lock()
+        self._last_raw_frame = None
+        self._snap_count = 0
 
         # Render panel + encode JPEG la viec cua UI, khong thuoc pipeline dieu
         # khien. Worker chi giu payload moi nhat (khong xep hang frame cu).
@@ -996,12 +1000,15 @@ class LaneTuningUI(object):
             value=4, min=0, max=15, description='Nut dead-man:',
             layout=widgets.Layout(width='190px'))
         self.session_name = widgets.Text(
-            value='bai1_taycam', description='Session:',
-            layout=widgets.Layout(width='300px'))
+            value='label_san' if self.simple else 'bai1_taycam',
+            description='Session:',
+            layout=widgets.Layout(width='240px'))
+        default_hz = (3.0 if self.simple
+                      else float(cfgget('manual.sample_hz', 10.0)))
         self.sample_hz = widgets.BoundedFloatText(
-            value=float(cfgget('manual.sample_hz', 10.0)), min=1.0, max=30.0,
-            step=1.0, description='Anh/giay:',
-            layout=widgets.Layout(width='180px'))
+            value=default_hz, min=0.5, max=30.0,
+            step=0.5, description='Anh/giay:',
+            layout=widgets.Layout(width='170px'))
 
         self.line_color = widgets.Dropdown(
             options=[('do (sa ban tap)', 'red'), ('trang (sa ban thi)', 'white')],
@@ -1048,9 +1055,16 @@ class LaneTuningUI(object):
             description='LAI TAY (thu data)', button_style='warning',
             layout=widgets.Layout(width='210px'),
             tooltip='Ban lai bang tay cam; CV van chay nen de so sanh')
-        self.btn_data = widgets.Button(description='GHI DATA (train)',
-                                       button_style='success',
-                                       layout=widgets.Layout(width='190px'))
+        self.btn_data = widgets.Button(
+            description='GHI ANH JPG',
+            button_style='success',
+            layout=widgets.Layout(width='160px'),
+            tooltip='Chup lien tuc anh roi .jpg vao data/driving/<session>/images/ de label')
+        self.btn_snap = widgets.Button(
+            description='CHUP 1 ANH',
+            button_style='primary',
+            layout=widgets.Layout(width='155px'),
+            tooltip='Luu ngay 1 anh .jpg vao data/driving/<session>_snap/images/ de label')
         self.btn_record = widgets.Button(description='GHI VIDEO',
                                          layout=widgets.Layout(width='150px'))
         # Ghi CSV ngay tu giao dien. Truoc day chi CLI moi ghi, nen muon co so
@@ -1072,6 +1086,7 @@ class LaneTuningUI(object):
         self.btn_pad.on_click(self._on_probe_controller)
         self.btn_manual.on_click(self._on_manual)
         self.btn_data.on_click(self._on_data)
+        self.btn_snap.on_click(self._on_snap)
         self.btn_record.on_click(self._on_record)
         self.btn_reset.on_click(lambda _b: self.engine.stats.reset())
         self.btn_save.on_click(self._on_save)
@@ -1244,6 +1259,8 @@ class LaneTuningUI(object):
                 time.sleep(0.005)
                 continue
             last_id = frame_id
+            with self._snap_lock:
+                self._last_raw_frame = frame
 
             now = time.time()
             now_mono = time.monotonic()
@@ -1343,6 +1360,11 @@ class LaneTuningUI(object):
                 self._log('Loi dong session data: %s' % exc)
             except Exception:
                 pass
+        try:
+            with self._snap_lock:
+                self._last_raw_frame = None
+        except Exception:
+            pass
         try:
             grabber.stop()
         except Exception:
@@ -1633,6 +1655,14 @@ class LaneTuningUI(object):
                 '<tr><td>CNN infer</td><td><b>%.1f ms</b></td>'
                 '<td style="padding-left:18px">CNN tong</td><td><b>%.1f ms</b></td></tr>'
                 % (inf_ms, tot_ms))
+        data_row = ''
+        writer = self._writer
+        if writer is not None:
+            data_row = (
+                '<tr><td colspan="4" style="color:#0a7d3b">'
+                '<b>DANG GHI ANH JPG: %d anh</b> (vut %d) &rarr; '
+                '<code>%s/images/</code></td></tr>'
+                % (writer.count, writer.dropped, writer.session_dir))
         return (
             '%s<table style="font-family:monospace">'
             '<tr><td>so mau</td><td><b>%d</b></td>'
@@ -1643,10 +1673,10 @@ class LaneTuningUI(object):
             '<td style="padding-left:18px">lai doi dau</td><td><b>%d</b></td></tr>'
             '<tr><td>FPS xu ly</td><td><b>%.1f</b></td>'
             '<td style="padding-left:18px">muc tieu</td><td><b>&gt;=25</b></td></tr>'
-            '%s'
+            '%s%s'
             '</table>' % (banner, s['n'], s['loss_pct'], s['cte_rms'],
                           s['cte_p95'], s['bands_mean'], s['steer_flips'],
-                          self._fps, cnn_row))
+                          self._fps, cnn_row, data_row))
 
     # --------------------------------------------------- vong dieu khien 30 Hz
     def _controller_ready(self):
@@ -1815,12 +1845,36 @@ class LaneTuningUI(object):
                 self._log('Khong mo duoc session data: %s' % exc)
                 return
             path = self._writer.session_dir
-        self.btn_data.description = 'DUNG GHI DATA'
+            self._last_sample = 0.0
+        self.btn_data.description = 'DUNG GHI ANH'
         self.btn_data.button_style = 'danger'
-        self._log('BAT DAU GHI DATA: %s (%.0f anh/giay)'
+        self._log('BAT DAU GHI ANH JPG: %s/images/ (%.1f anh/giay)'
                   % (path, float(self.sample_hz.value)))
-        self._log('Nhan lai/ga cua NGUOI nam o steering_cmd/throttle_cmd; '
-                  'lenh CV cung frame nam o cv_steer/cv_throttle.')
+
+    def _on_snap(self, _b=None):
+        with self._snap_lock:
+            frame = None if self._last_raw_frame is None else self._last_raw_frame.copy()
+        if frame is None:
+            self._log('Mo camera truoc khi chup anh.')
+            return
+        try:
+            sess = _safe_session_name(self.session_name.value)
+            images_dir = os.path.join(self.data_root, '%s_snap' % sess, 'images')
+            if not os.path.isdir(images_dir):
+                os.makedirs(images_dir)
+            self._snap_count += 1
+            fname = 'snap_%s_%04d.jpg' % (
+                time.strftime('%Y%m%d_%H%M%S'), self._snap_count)
+            out_path = os.path.join(images_dir, fname)
+            ok = cv2.imwrite(out_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            if not ok:
+                raise IOError('cv2.imwrite tra ve False: ' + out_path)
+            self.btn_snap.description = 'CHUP 1 ANH (%d)' % self._snap_count
+            h, w = frame.shape[:2]
+            self._log('DA CHUP ANH #%d (%dx%d) -> %s'
+                      % (self._snap_count, w, h, out_path))
+        except Exception as exc:
+            self._log('LOI CHUP ANH: %s' % exc)
 
     def _stop_data_locked(self):
         writer = self._writer
@@ -1831,11 +1885,11 @@ class LaneTuningUI(object):
             writer.close()
         except Exception as exc:
             self._log('Loi dong session data: %s' % exc)
-        self.btn_data.description = 'GHI DATA (train)'
+        self.btn_data.description = 'GHI ANH JPG'
         self.btn_data.button_style = 'success'
         if writer.error is not None:
-            self._log('LOI GHI DATA: %s' % writer.error)
-        self._log('DUNG GHI DATA: %d mau (vut %d) -> %s'
+            self._log('LOI GHI ANH JPG: %s' % writer.error)
+        self._log('DUNG GHI ANH JPG: %d anh (vut %d) -> %s/images/'
                   % (writer.count, writer.dropped, writer.session_dir))
 
     def _data_metadata(self):
@@ -1864,7 +1918,7 @@ class LaneTuningUI(object):
         writer = self._writer
         if writer is None:
             return
-        interval = 1.0 / max(1.0, float(self.sample_hz.value))
+        interval = 1.0 / max(0.2, float(self.sample_hz.value))
         if (now_mono - self._last_sample) < interval:
             return
         self._last_sample = now_mono
@@ -2608,6 +2662,8 @@ class LaneTuningUI(object):
             canh_bao,
             w.HBox([self.btn_open, self.btn_run, self.btn_halt, self.btn_stop]),
             w.HBox([self.btn_log, self.btn_record]),
+            w.HBox([self.session_name, self.sample_hz, self.btn_data,
+                    self.btn_snap]),
             w.HBox([self.preview,
                     w.VBox([w.HTML('<b style="font-size:14px">DIEU CHINH</b>'),
                             self._build_simple_panel(), self.btn_close])]),
@@ -2635,7 +2691,7 @@ class LaneTuningUI(object):
         row_drive = w.HBox([self.btn_open, self.btn_pad, self.btn_manual,
                             self.btn_run])
         row_stop = w.HBox([self.btn_halt, self.btn_stop, self.btn_data,
-                           self.btn_record])
+                           self.btn_snap, self.btn_record])
         row_tools = w.HBox([self.btn_log, self.btn_reset, self.btn_save,
                             self.btn_close])
 
